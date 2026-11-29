@@ -33,7 +33,7 @@ import re
 import urllib.request
 import webbrowser
 import warnings
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import NormalDist
 
@@ -3134,43 +3134,103 @@ def fetch_forecasts(wk):
     if not todo:
         return out
     url = ("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}"
-           "&hourly=temperature_2m,wind_speed_10m,wind_gusts_10m,precipitation_probability"
-           "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=16&timezone=UTC").format(
+           "&hourly=temperature_2m,wind_speed_10m,wind_gusts_10m,precipitation_probability,precipitation"
+           "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&forecast_days=16&timezone=UTC").format(
         ",".join(f"{t[1][0]:.3f}" for t in todo), ",".join(f"{t[1][1]:.3f}" for t in todo))
-    data, last = None, ""
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "nfl-predictor/1.0 (personal project)"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            break
-        except Exception as ex:
-            body = ""
+
+    def get_json(u, tries=3):
+        last_ = ""
+        for attempt in range(tries):
             try:
-                body = ex.read().decode("utf-8", "ignore")[:200]          # HTTPError carries the server's explanation
-            except Exception:
-                pass
-            last = f"{type(ex).__name__}: {ex} {body}".strip()
-            time.sleep(2 * (attempt + 1))
+                req = urllib.request.Request(u, headers={"User-Agent": "nfl-predictor/1.0 (personal project)",
+                                                         "Accept": "application/geo+json, application/json"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8")), ""
+            except Exception as ex:
+                body = ""
+                try:
+                    body = ex.read().decode("utf-8", "ignore")[:200]
+                except Exception:
+                    pass
+                last_ = f"{type(ex).__name__}: {ex} {body}".strip()
+                time.sleep(2 * (attempt + 1))
+        return None, last_
+
+    data, last = get_json(url)
     if data is None:
-        print(f"  ! weather forecast request failed after 3 tries: {last}")
-        return out
-    if isinstance(data, dict):
+        print(f"  ! Open-Meteo forecast request failed after 3 tries: {last}")
+        data = []
+    elif isinstance(data, dict):
         if data.get("error"):
-            print(f"  ! weather service refused the request: {data.get('reason')}")
-            return out
-        data = [data]
+            print(f"  ! Open-Meteo refused the request: {data.get('reason')}")
+            data = []
+        else:
+            data = [data]
+    om = {}
     for t, d in zip(todo, data):
         try:
             h = d["hourly"]
             i = h["time"].index(t[2])
             hrs = range(i, min(i + 3, len(h["time"])))                         # about the length of the game
             g_ = lambda k: [h[k][j] for j in hrs if h.get(k) and h[k][j] is not None]
-            out[t[0]] = {"temp": float(np.mean(g_("temperature_2m"))), "wind": float(np.mean(g_("wind_speed_10m"))),
-                         "gust": float(np.max(g_("wind_gusts_10m"))), "rain": float(np.max(g_("precipitation_probability"))),
-                         "dome": False}
+            om[t[0]] = {"temp": float(np.mean(g_("temperature_2m"))), "wind": float(np.mean(g_("wind_speed_10m"))),
+                        "gust": float(np.max(g_("wind_gusts_10m"))), "rain": float(np.max(g_("precipitation_probability"))),
+                        "precip": float(np.sum(g_("precipitation"))) if h.get("precipitation") else None}
         except Exception as ex:
-            print(f"  ! no forecast for {t[3]} @ {t[4]} (kickoff hour {t[2]} not in the forecast: {ex})")
+            print(f"  ! Open-Meteo has no forecast for {t[3]} @ {t[4]} (kickoff hour {t[2]}: {ex})")
+
+    # The US National Weather Service forecast (what weather apps and local news are built on) for the same hours. It is
+    # the better source for rain chances, so where it answers, its rain chance and wording are used (the higher of the two
+    # rain chances wins) and the wind is the higher of the two.
+    import re
+    from datetime import timezone
+    nws_pts, nws_fail = {}, 0
+    for t in todo:
+        try:
+            ko = datetime.strptime(t[2], "%Y-%m-%dT%H:%M")
+            if t[1] not in nws_pts:
+                pj, err = get_json(f"https://api.weather.gov/points/{t[1][0]:.4f},{t[1][1]:.4f}", tries=2)
+                nws_pts[t[1]] = None if pj is None else pj["properties"]["forecastHourly"]
+            hf = nws_pts[t[1]]
+            if hf is None:
+                raise ValueError("no hourly forecast link")
+            fj, err = get_json(hf, tries=2)
+            if fj is None:
+                raise ValueError(err)
+            sel = []
+            for p in fj["properties"]["periods"]:
+                st = datetime.fromisoformat(p["startTime"]).astimezone(timezone.utc).replace(tzinfo=None)
+                en = datetime.fromisoformat(p["endTime"]).astimezone(timezone.utc).replace(tzinfo=None)
+                if st < ko + timedelta(hours=3) and en > ko:
+                    sel.append(p)
+            if not sel:
+                raise ValueError("kickoff is beyond the forecast range")
+            num = lambda v_: max([float(x) for x in re.findall(r"\d+", str(v_))] or [0.0])
+            pops = [((p.get("probabilityOfPrecipitation") or {}).get("value")) for p in sel]
+            pops = [float(x) for x in pops if x is not None]
+            worst = max(sel, key=lambda p: ((p.get("probabilityOfPrecipitation") or {}).get("value") or 0))
+            nw = {"temp": float(np.mean([p["temperature"] for p in sel])), "wind": float(np.mean([num(p.get("windSpeed")) for p in sel])),
+                  "gust": max([num(p.get("windGust")) for p in sel] or [0.0]), "rain": max(pops) if pops else None,
+                  "desc": str(worst.get("shortForecast") or "")}
+            b0 = om.get(t[0])
+            if b0 is None:
+                om[t[0]] = dict(nw, precip=None)
+            else:
+                b0["rain"] = max(x for x in (b0.get("rain"), nw["rain"]) if x is not None) if (b0.get("rain") is not None or nw["rain"] is not None) else None
+                b0["wind"] = max(b0["wind"], nw["wind"])
+                b0["gust"] = max(b0["gust"], nw["gust"])
+                b0["desc"] = nw["desc"]
+                b0["src"] = "NWS + Open-Meteo"
+            om[t[0]].setdefault("src", "NWS")
+        except Exception as ex:
+            nws_fail += 1
+            if nws_fail <= 3:
+                print(f"  ! National Weather Service forecast unavailable for {t[3]} @ {t[4]} ({ex})")
+    for gid, v in om.items():
+        v["dome"] = False
+        v["fetched"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        v.setdefault("src", "Open-Meteo")
+        out[gid] = v
     got = sum(1 for v in out.values() if not v.get("dome") and "temp" in v)
     print(f"Weather forecasts: {got} of {len(todo)} outdoor game(s) found" + ("" if got else " (treating games as calm and mild)"))
     return out
@@ -4261,12 +4321,29 @@ def write_html_report(pred, report, elo_ratings, season_stats=None, logos=None, 
             tags.append("cold")
         elif t_ >= 85:
             tags.append("hot")
-        if w.get("rain") is not None and w["rain"] >= 50:
-            tags.append(f"{w['rain']:.0f}% chance of precipitation")
+        pr_ = w.get("precip")
+        if (pr_ is not None and pr_ >= 0.15) or (w.get("rain") is not None and w["rain"] >= 70):
+            tags.append("heavy rain expected" if (pr_ or 0) >= 0.3 else "rain expected")
+        elif (pr_ is not None and pr_ >= 0.03) or (w.get("rain") is not None and w["rain"] >= 40):
+            tags.append("rain possible")
         gust = f", gusts to {w['gust']:.0f}" if w.get("gust") and w["gust"] >= wd_ + 5 else ""
-        src = "recorded at the game" if w.get("recorded") else "forecast at kickoff"
+        rain_txt = ""
+        if w.get("rain") is not None and not w.get("recorded"):
+            rain_txt = f", rain chance {w['rain']:.0f}%" + (f" (about {pr_:.2f} in)" if pr_ else "")
+        fetched = ""
+        if w.get("fetched"):                                   # when this forecast was pulled (Central), so an old page is obvious
+            try:
+                ft = datetime.strptime(w["fetched"], "%Y-%m-%d %H:%M") - timedelta(hours=5 if 3 <= int(w["fetched"][5:7]) <= 10 else 6)
+                fetched = f", pulled {ft.strftime('%a %-I:%M %p')} CT"
+            except Exception:
+                pass
+        src = ("recorded at the game" if w.get("recorded") else f"{w.get('src', 'forecast')} forecast at kickoff") + fetched
+        if w.get("desc"):
+            if any(k_ in w["desc"].lower() for k_ in ("rain", "shower", "thunder", "drizzle", "snow", "sleet")):
+                tags = [t for t in tags if "rain" not in t]          # the NWS wording already says it
+            tags.insert(0, w["desc"].lower())
         tag = f' &middot; <b>{e("; ".join(tags))}</b>' if tags else " &middot; no weather concerns"
-        return (f'<div class="wxbox"><b>Weather</b> {t_:.0f}&deg;F, wind {wd_:.0f} mph{e(gust)}{tag} '
+        return (f'<div class="wxbox"><b>Weather</b> {t_:.0f}&deg;F, wind {wd_:.0f} mph{e(gust)}{e(rain_txt)}{tag} '
                 f'<span class="wxsrc">({src})</span></div>')
 
     def why_html(r):
