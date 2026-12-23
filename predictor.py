@@ -4026,6 +4026,15 @@ table.mp td{vertical-align:middle}.mp-row{cursor:pointer}.mp-row:hover td{backgr
 .mp-pick .tl{font-weight:800;color:var(--accent)}
 .mp-conf{min-width:150px}.mp-conf .bar{margin-top:3px;max-width:140px}
 .mp-sc{white-space:nowrap}.mp-v{font-size:13px;color:var(--muted);white-space:nowrap}.mp-v.far{color:#d98a1f;font-weight:700}
+.mp-line{display:block;font-size:13px;white-space:nowrap;color:var(--muted)}.mp-line.pk{color:var(--text);font-weight:700}
+.mp-sub{display:block;font-size:12px;color:var(--muted);margin-top:2px}.mp-tier{font-size:12px;color:var(--muted)}
+@media(max-width:700px){
+table.mp,table.mp tbody{display:block;width:100%}table.mp tr:first-child{display:none}
+table.mp tr.mp-row{display:block;border:1px solid var(--line,#e3e3e3);border-radius:10px;margin:0 0 10px;padding:8px 10px}
+table.mp td{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;border:0;padding:3px 0;text-align:right}
+table.mp td::before{content:attr(data-l);font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;flex:0 0 auto;padding-top:2px}
+table.mp td.num{text-align:right}.mp-conf{min-width:0}.mp-conf .bar{max-width:100%}.mp-sc,.mp-line{white-space:normal}
+}
 .mp-res{font-weight:700;white-space:nowrap}.mp-res.ok{color:#2e9e5b}.mp-res.no{color:#c0392b}.mp-res.tie{color:var(--muted)}
 .dogs{margin-top:22px}.dogs h3,.pltier h3{margin:0 0 4px;font-size:17px}
 .dogs .sub2,.pltier .sub2{margin:0 0 10px;font-size:13px;color:var(--muted)}
@@ -4612,12 +4621,28 @@ def write_html_report(pred, report, elo_ratings, season_stats=None, logos=None, 
         conf_ = max(r["p_home"], 1 - r["p_home"]) * 100
         tier_ = "Strong" if conf_ >= 65 else ("Moderate" if conf_ >= 57 else "Lean")
         vp_ = r.get("v_prob")
-        if vp_ is None or pd.isna(vp_):
-            veg_ = '<span class="mp-v">-</span>'
+        sp_ = r.get("v_spread")
+        if sp_ is None or pd.isna(sp_):
+            veg_ = '<span class="mp-v">no line yet</span>'
         else:
-            mk_ = vp_ if r["winner"] == r["home"] else 1 - vp_
-            far_ = abs(r["p_home"] - vp_) * 100 >= MARKET_FLAG_PTS
-            veg_ = f'<span class="mp-v{" far" if far_ else ""}">Vegas {mk_ * 100:.0f}%</span>'
+            def _n(x):
+                return f"{x:+g}" if x != 0 else "PK"
+
+            def _m(v):
+                return "" if v is None or pd.isna(v) else f" &middot; ML {int(v):+d}"
+            ph_ = r["winner"] == r["home"]
+            veg_ = (f'<span class="mp-line{"" if ph_ else " pk"}">{e(r["away"])} {_n(sp_)}{_m(r.get("v_ml_away"))}</span>'
+                    f'<span class="mp-line{" pk" if ph_ else ""}">{e(r["home"])} {_n(-sp_)}{_m(r.get("v_ml_home"))}</span>')
+            bits_ = []
+            tot_ = r.get("v_total")
+            if tot_ is not None and not pd.isna(tot_):
+                bits_.append(f"Total {tot_:g}")
+            if vp_ is not None and not pd.isna(vp_):
+                mk_ = vp_ if ph_ else 1 - vp_
+                far_ = abs(r["p_home"] - vp_) * 100 >= MARKET_FLAG_PTS
+                bits_.append(f'<span class="mp-v{" far" if far_ else ""}">Vegas {mk_ * 100:.0f}% on pick</span>')
+            if bits_:
+                veg_ += '<span class="mp-sub">' + " &middot; ".join(bits_) + '</span>'
         res_ = ""
         if r.get("played"):
             fa_, fh_ = int(r["final_a"]), int(r["final_h"])
@@ -4627,17 +4652,17 @@ def write_html_report(pred, report, elo_ratings, season_stats=None, logos=None, 
                 ok_ = (r["winner"] == r["home"]) == (fh_ > fa_)
                 res_ = f'<span class="mp-res {"ok" if ok_ else "no"}">{"&#10003;" if ok_ else "&#10007;"} {fa_}&ndash;{fh_}</span>'
         mp_rows.append(
-            f'<tr class="mp-row" data-g="{gi_}"><td class="num">{rank_}</td><td class="mp-pick">{tm(r["winner"], True)}</td>'
-            f'<td>{tm(r["away"])} <span class="at">@</span> {tm(r["home"])}</td>'
-            f'<td class="mp-conf"><b>{conf_:.1f}%</b><span class="bar"><span class="fill" style="width:{conf_:.1f}%"></span></span></td>'
-            f'<td>{tier_}</td><td class="mp-sc">{e(r["away"])} {r["score_a"]} &ndash; {r["score_h"]} {e(r["home"])}</td>'
-            f'<td>{veg_}</td><td>{res_}</td></tr>')
+            f'<tr class="mp-row" data-g="{gi_}"><td class="num" data-l="#">{rank_}</td><td class="mp-pick" data-l="Pick">{tm(r["winner"], True)}</td>'
+            f'<td data-l="Game">{tm(r["away"])} <span class="at">@</span> {tm(r["home"])}</td>'
+            f'<td class="mp-conf" data-l="Confidence"><b>{conf_:.1f}%</b> <span class="mp-tier">{tier_}</span><span class="bar"><span class="fill" style="width:{conf_:.1f}%"></span></span></td>'
+            f'<td class="mp-sc" data-l="Predicted score">{e(r["away"])} {r["score_a"]} &ndash; {r["score_h"]} {e(r["home"])}</td>'
+            f'<td class="mp-mk" data-l="Vegas line &amp; odds">{veg_}</td><td data-l="Result">{res_}</td></tr>')
     modelpicks_html = (
         '<div class="toppane" id="p-modelpicks" hidden>'
         '<p class="note" style="margin-top:0">Every game this week, most confident pick first. Confidence is the win probability '
         'of the picked team. Tap a row to open that game.</p>'
-        '<div class="scroll"><table class="mp"><tr><th class="num">#</th><th>Pick</th><th>Game</th><th>Confidence</th><th>Tier</th>'
-        '<th>Predicted score</th><th>Market</th><th>Result</th></tr>' + "".join(mp_rows) + '</table></div>' + dogs_html + '</div>')
+        '<div class="scroll"><table class="mp"><tr><th class="num">#</th><th>Pick</th><th>Game</th><th>Confidence</th>'
+        '<th>Predicted score</th><th>Vegas line &amp; odds</th><th>Result</th></tr>' + "".join(mp_rows) + '</table></div>' + dogs_html + '</div>')
 
     # ---- league table: every team's season stats with ranks ----
     if st is not None:
